@@ -61,8 +61,16 @@ class FileCheckpoints(FileManagerMixin, Checkpoints):
     def restore_checkpoint(self, contents_mgr, checkpoint_id, path):
         """Restore a checkpoint."""
         src_path = self.checkpoint_path(checkpoint_id, path)
+        if not os.path.isfile(src_path):
+            self.no_such_checkpoint(path, checkpoint_id)
         dest_path = contents_mgr._get_os_path(path)
         self._copy(src_path, dest_path)
+        # Restoring replaces the notebook bytes at *path*; path-bound trust
+        # for that path is revoked even if the restored bytes are identical
+        # to the current ones.  Managers without path-bound trust ignore this.
+        revoke_path_trust = getattr(contents_mgr, "_path_trust_revoke", None)
+        if callable(revoke_path_trust):
+            revoke_path_trust(path)
 
     # ContentsManager-independent checkpoint API
     def rename_checkpoint(self, checkpoint_id, old_path, new_path):
@@ -148,8 +156,16 @@ class AsyncFileCheckpoints(FileCheckpoints, AsyncFileManagerMixin, AsyncCheckpoi
     async def restore_checkpoint(self, contents_mgr, checkpoint_id, path):
         """Restore a checkpoint."""
         src_path = self.checkpoint_path(checkpoint_id, path)
+        if not os.path.isfile(src_path):
+            self.no_such_checkpoint(path, checkpoint_id)
         dest_path = contents_mgr._get_os_path(path)
         await self._copy(src_path, dest_path)
+        # Restoring replaces the notebook bytes at *path*; path-bound trust
+        # for that path is revoked even if the restored bytes are identical
+        # to the current ones.  Managers without path-bound trust ignore this.
+        revoke_path_trust = getattr(contents_mgr, "_path_trust_revoke", None)
+        if callable(revoke_path_trust):
+            await run_sync(revoke_path_trust, path)
 
     async def checkpoint_model(self, checkpoint_id, os_path):
         """construct the info dict for a given checkpoint"""

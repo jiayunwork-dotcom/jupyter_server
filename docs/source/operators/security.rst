@@ -453,6 +453,34 @@ long time. Users can explicitly trust a notebook in two ways:
 These two methods simply load the notebook, compute a new signature, and add
 that signature to the user's database.
 
+Path-bound trust mode
+*********************
+
+The signature model is content-based but not path-based: a copy of a trusted
+notebook, or a notebook restored from a checkpoint with identical bytes,
+inherits the global signature and is shown as trusted.  For deployments that
+want trust to be bound to a specific API path and the exact bytes approved at
+that path, the local file contents managers provide the opt-in
+``path_bound_trust`` trait (default ``False``):
+
+.. code-block:: python
+
+    # jupyter_server_config.py
+    c.FileContentsManager.path_bound_trust = True
+
+In this mode ``POST /api/contents/<path>/trust`` (or
+``FileContentsManager.trust_notebook(path)``) records the current disk bytes
+at that path in a persistent, multi-process-safe registry stored inside the
+contents root; ``GET /api/contents/<path>`` marks code cells trusted only when
+the read bytes match the record for that path.  Saving a notebook or restoring
+a checkpoint revokes the authorization even when the bytes are unchanged;
+copies never inherit it; renames migrate it and deletes remove it.  Global
+signatures and ``trusted`` flags in save payloads are not consulted.  See
+:ref:`contents_api` (the *Path-bound notebook trust* section of the Contents
+API developer documentation) for the full operation semantics and concurrency
+guarantees.  With the option disabled (the default), the standard signature
+behavior described above is unchanged.
+
 Reporting security issues
 -------------------------
 

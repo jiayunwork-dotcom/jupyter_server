@@ -183,6 +183,93 @@ following guarantees are made:
 * The empty string (``""``) represents the root directory.
 
 
+Path-bound notebook trust
+-------------------------
+
+.. versionadded:: 2.18
+
+By default, notebook trust is the global HMAC signature model implemented by
+:class:`nbformat.sign.NotebookNotary`: once a notebook's signature is stored in
+the user's signature database, any notebook with the same signed bytes is
+trusted, regardless of its path.  That means a copy of a trusted notebook, or a
+notebook restored from a checkpoint whose bytes are identical, would still be
+marked trusted when opened.
+
+The local file contents managers provide an opt-in alternative, **path-bound
+trust**, enabled with the boolean trait ``path_bound_trust`` (default
+``False``) on both :class:`~filemanager.FileContentsManager` and
+:class:`~filemanager.AsyncFileContentsManager` (and their subclasses, such as
+:class:`~largefilemanager.AsyncLargeFileManager`, which is the server default):
+
+.. code-block:: python
+
+    from jupyter_server.services.contents.filemanager import FileContentsManager
+
+    cm = FileContentsManager(root_dir="/srv/notebooks", path_bound_trust=True)
+
+Or via configuration (the ``FileContentsManager`` section applies to the
+asynchronous manager and its subclasses as well):
+
+.. code-block:: python
+
+    # jupyter_server_config.py
+    c.FileContentsManager.path_bound_trust = True
+
+When enabled, ``trust_notebook(path)`` approves the **current disk bytes** at
+the API path *path* and records a digest of those bytes in a persistent
+registry.  It returns ``None`` on success; a missing path raises
+``HTTPError(404)`` and an existing path that is not a regular, non-symlink
+``.ipynb`` notebook raises ``HTTPError(400)``.
+
+``get(path)`` marks every code cell's ``metadata.trusted`` according to the
+bytes it actually read: a cell is trusted only when the registry contains an
+authorization for that exact API path whose approved digest matches the read
+bytes.  The global signature database and any ``trusted`` markers embedded in a
+save payload are never used as authorization in this mode; the per-cell flags
+are overwritten on load.
+
+The registry is a hidden JSON document (``.jupyter-path-trust.json``) at the
+root of ``root_dir``, updated atomically and serialized with an ``flock`` lock
+file (``.jupyter-path-trust.lock``).  It survives server restarts and is safe
+for several server processes serving the same ``root_dir`` concurrently.  A
+process killed mid-operation can at worst leave a stale record whose digest no
+longer matches the bytes on disk, in which case the notebook is reported
+untrusted (fail closed); records for unrelated paths are untouched.
+
+The supported scope is the Linux local ``root_dir``: regular, non-symlink
+``.ipynb`` files inside it, the directories that contain them, and the default
+file checkpoints (``.ipynb_checkpoints``, with checkpoint id ``"checkpoint"``).
+
+The contents operations maintain the registry as follows:
+
+- ``trust_notebook(path)`` approves the current bytes at *path* and returns
+  ``None``.
+- ``get(path)`` marks code cells ``trusted`` only when the read bytes match
+  the record for *path*.
+- ``save(model, path)`` for a notebook revokes the authorization at *path*
+  after the bytes are written, even if the bytes are unchanged.
+- ``create_checkpoint(path)`` preserves the source authorization.
+- ``restore_checkpoint(cid, path)`` revokes the authorization at *path* after
+  the checkpoint bytes are copied back, even if identical.  *cid* is the
+  ``id`` returned by ``create_checkpoint``.
+- ``copy(from_path, to_path)`` preserves the source record; the copy has no
+  record and is untrusted.  Copying a directory copies none of the records.
+- ``rename(old_path, new_path)`` moves the record for a notebook, or every
+  record below a renamed directory, to the corresponding new path.
+- ``delete(path)`` removes the record for a file, or every record below a
+  deleted directory.  Recreating the same name with the same content does not
+  restore trust.
+- Any operation that raises before modifying the files (for example a
+  ``404``/``400``/``409`` error) leaves the existing authorization intact.
+
+The same behavior is available through the REST API: ``POST
+/api/contents/<path>/trust`` calls ``trust_notebook`` (HTTP ``201`` on
+success), and ``GET /api/contents/<path>`` returns the resulting per-cell
+``metadata.trusted`` flags.  With ``path_bound_trust = False`` (the default),
+all of the above is disabled and the historical signature-based trust
+behavior is unchanged.
+
+
 Writing a Custom ContentsManager
 --------------------------------
 

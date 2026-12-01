@@ -34,6 +34,12 @@ from jupyter_server.utils import to_api_path
 from .filecheckpoints import AsyncFileCheckpoints, FileCheckpoints
 from .fileio import AsyncFileManagerMixin, FileManagerMixin
 from .manager import AsyncContentsManager, ContentsManager, copy_pat
+from .path_trust import (
+    PATH_BOUND_TRUST_HELP,
+    PathTrustStore,
+    is_regular_non_symlink,
+    normalize_api_path,
+)
 
 try:
     from os.path import samefile
@@ -117,6 +123,12 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
         if the data size is too big for the trash/recycle bin the directory will be permanently
         deleted. If False (default), the non-empty directory will be sent to the trash only
         if safe. And if ``delete_to_trash`` is True, the directory won't be deleted.""",
+    )
+
+    path_bound_trust = Bool(
+        False,
+        config=True,
+        help=PATH_BOUND_TRUST_HELP,
     )
 
     @default("files_handler_class")
@@ -397,7 +409,7 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
             nb, bytes_content = self._read_notebook(
                 os_path, as_version=4, capture_validation_error=validation_error, raw=True
             )
-            self.mark_trusted_cells(nb, path)
+            self._apply_notebook_trust(nb, path, os_path, bytes_content)
             model["content"] = nb
             model["format"] = "json"
             self.validate_notebook_model(model, validation_error)
@@ -498,6 +510,10 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
                 nb = nbformat.from_dict(model["content"])
                 self.check_and_sign(nb, path)
                 self._save_notebook(os_path, nb, capture_validation_error=validation_error)
+                # The bytes at this path have just been replaced, so any
+                # path-bound authorization for them is stale.  Revoke even when
+                # the serialized bytes are unchanged.
+                self._path_trust_revoke(path)
                 # One checkpoint should always exist for notebooks.
                 if not self.checkpoints.list_checkpoints(path):
                     self.create_checkpoint(path)
@@ -563,6 +579,10 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
                 send2trash(os_path)
             except OSError as e:
                 raise web.HTTPError(400, "send2trash failed: %s" % e) from e
+            # The path (and anything below it, for directories) is gone;
+            # drop its path-bound authorization so recreating it cannot
+            # inherit trust.
+            self._path_trust_delete(path)
             return
 
         if os.path.isdir(os_path):
@@ -572,10 +592,12 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
             self.log.debug("Removing directory %s", os_path)
             with self.perm_to_403():
                 shutil.rmtree(os_path)
+            self._path_trust_delete(path)
         else:
             self.log.debug("Unlinking file %s", os_path)
             with self.perm_to_403():
                 rm(os_path)
+            self._path_trust_delete(path)
 
     def rename_file(self, old_path, new_path):
         """Rename a file."""
@@ -600,6 +622,9 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
         try:
             with self.perm_to_403():
                 shutil.move(old_os_path, new_os_path)
+            # Move the path-bound authorization along with the notebook (or
+            # migrate every record below a renamed directory).
+            self._path_trust_rename(old_path, new_path)
         except web.HTTPError:
             raise
         except FileNotFoundError:
@@ -741,9 +766,109 @@ class FileContentsManager(FileManagerMixin, ContentsManager):
 
         return f"{size / (1 << (order * 10)):.4g} {units[order]}"
 
+    # ------------------------------------------------------------------
+    # Path-bound trust (opt-in via the ``path_bound_trust`` trait)
+    # ------------------------------------------------------------------
+
+    def _get_path_trust_store(self) -> PathTrustStore:
+        """Return the process-local handle to the persistent trust registry."""
+        store = getattr(self, "_path_trust_store_instance", None)
+        if store is None:
+            store = PathTrustStore(self.root_dir, log=self.log)
+            self._path_trust_store_instance = store
+        return store
+
+    def _apply_notebook_trust(self, nb, path, os_path, bytes_content):
+        """Set code-cell ``metadata.trusted`` for a freshly read notebook.
+
+        With ``path_bound_trust`` disabled this is the historical global
+        signature check.  When enabled, trust comes solely from a registry
+        record for *path* whose approved byte digest matches the bytes that
+        were actually read; global signatures and trusted markers embedded in
+        the notebook are ignored.  Symlinks and non-regular files are outside
+        the scope and are always reported untrusted.
+        """
+        if not self.path_bound_trust:
+            self.mark_trusted_cells(nb, path)
+            return
+        authorized = is_regular_non_symlink(os_path) and self._get_path_trust_store().is_authorized(
+            path, bytes_content
+        )
+        self.notary.mark_cells(nb, authorized)
+
+    def _path_trust_approve(self, path, bytes_content):
+        """Record approval of the current disk bytes at *path*."""
+        self._get_path_trust_store().approve(normalize_api_path(path), bytes_content)
+
+    def _path_trust_revoke(self, path):
+        """Revoke the authorization at exactly *path* when the feature is on."""
+        if self.path_bound_trust:
+            self._get_path_trust_store().revoke(normalize_api_path(path))
+
+    def _path_trust_delete(self, path):
+        """Clear authorization for a deleted file or directory tree."""
+        if self.path_bound_trust:
+            self._get_path_trust_store().delete_tree(normalize_api_path(path))
+
+    def _path_trust_rename(self, old_path, new_path):
+        """Migrate authorization records for a renamed file or directory."""
+        if self.path_bound_trust:
+            self._get_path_trust_store().rename_tree(
+                normalize_api_path(old_path), normalize_api_path(new_path)
+            )
+
+    def trust_notebook(self, path):
+        """Explicitly trust a notebook.
+
+        With ``path_bound_trust`` disabled this keeps the historical behavior
+        (mark the loaded notebook cells and sign it with the global notary).
+
+        With ``path_bound_trust`` enabled, the current disk bytes at the API
+        *path* are approved and persisted in the path-bound registry.  The
+        method returns ``None`` on success.
+
+        Raises
+        ------
+        HTTPError(404)
+            If *path* does not exist (or is outside ``root_dir`` / hidden).
+        HTTPError(400)
+            If *path* exists but is not a regular, non-symlink ``.ipynb``
+            notebook.
+        """
+        if not self.path_bound_trust:
+            return super().trust_notebook(path)
+
+        path = path.strip("/")
+        os_path = self._get_os_path(path)
+        four_o_four = "file or directory does not exist: %r" % path
+
+        if not self.exists(path):
+            raise web.HTTPError(404, four_o_four)
+
+        if not self.allow_hidden and is_hidden(os_path, self.root_dir):
+            self.log.info("Refusing to trust hidden file or directory %r, via 404 Error", os_path)
+            raise web.HTTPError(404, four_o_four)
+
+        if not path.endswith(".ipynb") or not is_regular_non_symlink(os_path):
+            raise web.HTTPError(400, "Not a notebook at path: %r" % path)
+
+        validation_error: dict[str, t.Any] = {}
+        _nb, bytes_content = self._read_notebook(
+            os_path, as_version=4, capture_validation_error=validation_error, raw=True
+        )
+        self._path_trust_approve(path, bytes_content)
+        self.log.warning("Path-bound trust granted for notebook %s", path)
+        return None
+
 
 class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, AsyncContentsManager):
     """An async file contents manager."""
+
+    path_bound_trust = Bool(
+        False,
+        config=True,
+        help=PATH_BOUND_TRUST_HELP,
+    )
 
     @default("checkpoints_class")
     def _checkpoints_class_default(self):
@@ -870,7 +995,13 @@ class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, Async
             nb, bytes_content = await self._read_notebook(
                 os_path, as_version=4, capture_validation_error=validation_error, raw=True
             )
-            self.mark_trusted_cells(nb, path)
+            if self.path_bound_trust:
+                authorized = is_regular_non_symlink(os_path) and await run_sync(
+                    self._get_path_trust_store().is_authorized, path, bytes_content
+                )
+                self.notary.mark_cells(nb, authorized)
+            else:
+                self.mark_trusted_cells(nb, path)
             model["content"] = nb
             model["format"] = "json"
             self.validate_notebook_model(model, validation_error)
@@ -963,6 +1094,10 @@ class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, Async
                 nb = nbformat.from_dict(model["content"])
                 self.check_and_sign(nb, path)
                 await self._save_notebook(os_path, nb, capture_validation_error=validation_error)
+                # The bytes at this path have just been replaced, so any
+                # path-bound authorization for them is stale.  Revoke even when
+                # the serialized bytes are unchanged.
+                await run_sync(self._path_trust_revoke, path)
                 # One checkpoint should always exist for notebooks.
                 if not (await self.checkpoints.list_checkpoints(path)):
                     await self.create_checkpoint(path)
@@ -1032,6 +1167,10 @@ class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, Async
                 send2trash(os_path)
             except OSError as e:
                 raise web.HTTPError(400, "send2trash failed: %s" % e) from e
+            # The path (and anything below it, for directories) is gone;
+            # drop its path-bound authorization so recreating it cannot
+            # inherit trust.
+            await run_sync(self._path_trust_delete, path)
             return
 
         if os.path.isdir(os_path):
@@ -1041,10 +1180,12 @@ class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, Async
             self.log.debug("Removing directory %s", os_path)
             with self.perm_to_403():
                 await run_sync(shutil.rmtree, os_path)
+            await run_sync(self._path_trust_delete, path)
         else:
             self.log.debug("Unlinking file %s", os_path)
             with self.perm_to_403():
                 await run_sync(rm, os_path)
+            await run_sync(self._path_trust_delete, path)
 
     async def rename_file(self, old_path, new_path):
         """Rename a file."""
@@ -1069,12 +1210,49 @@ class AsyncFileContentsManager(FileContentsManager, AsyncFileManagerMixin, Async
         try:
             with self.perm_to_403():
                 await run_sync(shutil.move, old_os_path, new_os_path)
+            # Move the path-bound authorization along with the notebook (or
+            # migrate every record below a renamed directory).
+            await run_sync(self._path_trust_rename, old_path, new_path)
         except web.HTTPError:
             raise
         except FileNotFoundError:
             raise web.HTTPError(404, f"File or directory does not exist: {old_path}") from None
         except Exception as e:
             raise web.HTTPError(500, f"Unknown error renaming file: {old_path} {e}") from e
+
+    async def trust_notebook(self, path):
+        """Explicitly trust a notebook (asynchronous version).
+
+        See :meth:`FileContentsManager.trust_notebook` for the path-bound
+        semantics enabled by ``path_bound_trust``.  When the option is off the
+        historical asynchronous trust/signing behavior is preserved.
+        """
+        if not self.path_bound_trust:
+            # The sync FileContentsManager.trust_notebook sits earlier in the
+            # MRO; bypass it to reach the asynchronous implementation.
+            return await AsyncContentsManager.trust_notebook(self, path)
+
+        path = path.strip("/")
+        os_path = self._get_os_path(path)
+        four_o_four = "file or directory does not exist: %r" % path
+
+        if not self.exists(path):
+            raise web.HTTPError(404, four_o_four)
+
+        if not self.allow_hidden and is_hidden(os_path, self.root_dir):
+            self.log.info("Refusing to trust hidden file or directory %r, via 404 Error", os_path)
+            raise web.HTTPError(404, four_o_four)
+
+        if not path.endswith(".ipynb") or not is_regular_non_symlink(os_path):
+            raise web.HTTPError(400, "Not a notebook at path: %r" % path)
+
+        validation_error: dict[str, t.Any] = {}
+        _nb, bytes_content = await self._read_notebook(
+            os_path, as_version=4, capture_validation_error=validation_error, raw=True
+        )
+        await run_sync(self._path_trust_approve, path, bytes_content)
+        self.log.warning("Path-bound trust granted for notebook %s", path)
+        return None
 
     async def dir_exists(self, path):
         """Does a directory exist at the given path"""
