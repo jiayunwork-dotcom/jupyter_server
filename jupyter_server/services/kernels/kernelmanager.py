@@ -14,7 +14,7 @@ import pathlib  # noqa: TCH003
 import sys
 import typing as t
 import warnings
-from collections import defaultdict
+from collections import defaultdict, deque
 from datetime import datetime, timedelta
 from functools import partial, wraps
 
@@ -51,6 +51,36 @@ from jupyter_server import DEFAULT_EVENTS_SCHEMA_PATH
 from jupyter_server._tz import isoformat, utcnow
 from jupyter_server.prometheus.metrics import KERNEL_CURRENTLY_RUNNING_TOTAL
 from jupyter_server.utils import ApiPath, import_item, to_os_path
+
+
+class OfflineBufferEntry:
+    """One buffered ZMQ message that may count against the offline buffer quota.
+
+    Attributes
+    ----------
+    kernel_id : str
+        The id of the kernel the message belongs to.
+    channel : str
+        The ZMQ channel on which the message was received.
+    msg_parts : list
+        The frames of the ZMQ message.
+    size : int
+        Number of bytes charged for this message, at least 1.
+    released : bool
+        Whether the message's bytes have already been returned to the quota.
+        Entries stay in the arrival-order queue until they are pruned, so this
+        flag guards against double refunds from late callbacks.
+    """
+
+    __slots__ = ("channel", "kernel_id", "msg_parts", "released", "size")
+
+    def __init__(self, kernel_id: str, channel: str, msg_parts: list[t.Any], size: int) -> None:
+        """Initialize a buffer entry."""
+        self.kernel_id = kernel_id
+        self.channel = channel
+        self.msg_parts = msg_parts
+        self.size = size
+        self.released = False
 
 
 class MappingKernelManager(MultiKernelManager):
@@ -135,6 +165,48 @@ class MappingKernelManager(MultiKernelManager):
         """,
     )
 
+    offline_buffer_max_bytes = Integer(
+        None,
+        allow_none=True,
+        config=True,
+        help="""Maximum total size, in bytes, of messages buffered for disconnected frontends.
+
+        The quota is shared by every kernel and channel managed by this
+        instance and only applies when ``buffer_offline_messages`` is enabled.
+        Each buffered ZMQ message is charged the sum of the byte sizes of all
+        of its frames, with a minimum charge of one byte per message.
+
+        When ``None`` (the default), buffered messages are not size-limited.
+        A non-negative integer caps the buffered bytes: messages that do not
+        fit are dropped, evicting the oldest still-undelivered buffered
+        messages first when space is needed.
+
+        Configure the cap in a config file, for example::
+
+            c.MappingKernelManager.offline_buffer_max_bytes = 10 * 1024 * 1024
+
+        Query the bytes currently charged with
+        ``MappingKernelManager.offline_buffer_bytes()``.
+        """,
+    )
+
+    @validate("offline_buffer_max_bytes")
+    def _validate_offline_buffer_max_bytes(self, proposal):
+        """Validate the offline buffer quota.
+
+        The quota must be a non-negative integer (``None`` disables the cap);
+        booleans and other non-integer or negative values are rejected.
+        """
+        value = proposal["value"]
+        if value is None:
+            return None
+        # bool is a subclass of int, but is not a valid quota value.
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise TraitError(
+                "offline_buffer_max_bytes must be a non-negative integer or None, got %r" % (value,)
+            )
+        return value
+
     kernel_info_timeout = Float(
         60,
         config=True,
@@ -153,7 +225,22 @@ class MappingKernelManager(MultiKernelManager):
 
     @default("_kernel_buffers")
     def _default_kernel_buffers(self):
-        return defaultdict(lambda: {"buffer": [], "session_key": "", "channels": {}})
+        # state is "buffering" while messages are collected for a disconnected
+        # session, or "handoff" while a reconnect probe is in progress.
+        return defaultdict(
+            lambda: {"buffer": [], "session_key": "", "channels": {}, "state": "buffering"}
+        )
+
+    # Buffered entries in arrival order across every kernel and channel;
+    # released entries are pruned lazily from the front of the deque.
+    _offline_buffer_entries = Any()
+
+    @default("_offline_buffer_entries")
+    def _default_offline_buffer_entries(self):
+        return deque()
+
+    # Bytes currently charged against offline_buffer_max_bytes.
+    _offline_buffer_bytes_used = Integer(0)
 
     last_kernel_activity = Instance(
         datetime,
@@ -193,6 +280,14 @@ class MappingKernelManager(MultiKernelManager):
         """notice that a kernel died"""
         self.log.warning("Kernel %s died, removing from map.", kernel_id)
         self.remove_kernel(kernel_id)
+
+    def remove_kernel(self, kernel_id):
+        """Remove a kernel from the map, releasing any buffered quota first."""
+        # the "dead" restart callback usually does this, but make sure a
+        # buffer or handoff left behind by a dead kernel cannot leak quota
+        if kernel_id in getattr(self, "_kernel_buffers", {}):
+            self._release_kernel_buffer(kernel_id)
+        return super().remove_kernel(kernel_id)
 
     def cwd_for_path(self, path, **kwargs):
         """Turn API path into absolute OS path."""
@@ -333,6 +428,119 @@ class MappingKernelManager(MultiKernelManager):
             return km.ports
         return None
 
+    def offline_buffer_bytes(self):
+        """Return the number of bytes currently charged against the offline buffer quota.
+
+        Returns 0 when ``offline_buffer_max_bytes`` is None (the quota is not
+        enabled) or when no buffered messages are being held.
+
+        Examples
+        --------
+        Set a 1 MiB cap and inspect the current usage::
+
+            manager.offline_buffer_max_bytes = 1024 * 1024
+            ...
+            used = manager.offline_buffer_bytes()
+            if used > manager.offline_buffer_max_bytes // 2:
+                manager.log.warning("Offline buffer is over half full")
+        """
+        if self.offline_buffer_max_bytes is None:
+            return 0
+        return self._offline_buffer_bytes_used
+
+    def _message_size(self, msg_parts):
+        """Charge at least one byte per message, even for an empty frame list."""
+        return max(1, sum(len(part) for part in msg_parts))
+
+    def _prune_released_entries(self):
+        """Drop released entries from the arrival-order queue's front."""
+        entries = self._offline_buffer_entries
+        while entries and entries[0].released:
+            entries.popleft()
+
+    def _release_entry(self, entry):
+        """Return one buffered message's bytes to the quota, if still charged."""
+        if entry.released or self.offline_buffer_max_bytes is None:
+            entry.released = True
+            return
+        entry.released = True
+        self._offline_buffer_bytes_used -= entry.size
+
+    def _release_buffer_entries(self, buffer_info):
+        """Release every entry held by a kernel buffer."""
+        for entry in buffer_info["buffer"]:
+            self._release_entry(entry)
+        self._prune_released_entries()
+
+    def _buffer_message(self, kernel_id, buffer_info, channel, msg_parts):
+        """Buffer one complete ZMQ message, applying the shared byte quota.
+
+        A message is charged the sum of the sizes of all of its frames, with
+        a minimum charge of one byte. Messages that cannot fit are dropped;
+        when space is needed, the oldest still-undelivered buffered messages
+        across all kernels and channels are evicted first.
+        """
+        self.log.debug("Buffering msg on %s:%s", kernel_id, channel)
+        size = self._message_size(msg_parts)
+        entry = OfflineBufferEntry(kernel_id, channel, msg_parts, size)
+
+        if self.offline_buffer_max_bytes is None:
+            # quota disabled: keep the original unbounded behavior
+            buffer_info["buffer"].append(entry)
+            return
+
+        limit = self.offline_buffer_max_bytes
+        # A single message larger than the whole quota is dropped on its own;
+        # existing buffered messages are left untouched.
+        if size > limit:
+            self.log.warning(
+                "Dropping buffered message of %s bytes for kernel %s; "
+                "offline_buffer_max_bytes is %s",
+                size,
+                kernel_id,
+                limit,
+            )
+            return
+
+        # Evict the oldest still-undelivered messages until the new one fits.
+        entries = self._offline_buffer_entries
+        while self._offline_buffer_bytes_used + size > limit:
+            self._prune_released_entries()
+            if not entries:
+                break
+            oldest = entries.popleft()
+            if oldest.released:
+                continue
+            oldest.released = True
+            self._offline_buffer_bytes_used -= oldest.size
+            if oldest.kernel_id in self._kernel_buffers:
+                old_buffer = self._kernel_buffers[oldest.kernel_id]
+                try:
+                    old_buffer["buffer"].remove(oldest)
+                except ValueError:
+                    pass
+            self.log.warning(
+                "Offline buffer quota (%s bytes) exceeded; dropping oldest "
+                "buffered message (%s bytes) for kernel %s",
+                limit,
+                oldest.size,
+                oldest.kernel_id,
+            )
+
+        # The limit is inclusive: using exactly all remaining bytes is allowed.
+        if self._offline_buffer_bytes_used + size <= limit:
+            buffer_info["buffer"].append(entry)
+            entries.append(entry)
+            self._offline_buffer_bytes_used += size
+        else:
+            self.log.warning(
+                "Dropping buffered message of %s bytes for kernel %s; "
+                "offline_buffer_max_bytes is %s",
+                size,
+                kernel_id,
+                limit,
+            )
+
     def start_buffering(self, kernel_id, session_key, channels):
         """Start buffering messages for a kernel
 
@@ -360,25 +568,45 @@ class MappingKernelManager(MultiKernelManager):
         buffer_info = self._kernel_buffers[kernel_id]
         # record the session key because only one session can buffer
         buffer_info["session_key"] = session_key
-        # TODO: the buffer should likely be a memory bounded queue, we're starting with a list to keep it simple
+        buffer_info["state"] = "buffering"
         buffer_info["buffer"] = []
         buffer_info["channels"] = channels
 
+        # Release any buffered quota if the kernel restarts or dies while
+        # buffering or while a reconnect probe is in progress.
+        def release_on_restart():
+            self._release_kernel_buffer(kernel_id)
+
+        buffer_info["restart_callback"] = release_on_restart
+        self.add_restart_callback(kernel_id, release_on_restart)
+        self.add_restart_callback(kernel_id, release_on_restart, "dead")
+
         # forward any future messages to the internal buffer
         def buffer_msg(channel, msg_parts):
-            self.log.debug("Buffering msg on %s:%s", kernel_id, channel)
-            buffer_info["buffer"].append((channel, msg_parts))
+            # Late callbacks from a previous buffering cycle must not touch a
+            # buffer that has since been handed off, replaced, or discarded.
+            # While a reconnect probe is in flight, ordinary messages on the
+            # buffered channels keep arriving here and are still enqueued;
+            # the probe's own requests and replies use separate sockets.
+            if self._kernel_buffers.get(kernel_id) is not buffer_info:
+                return
+            self._buffer_message(kernel_id, buffer_info, channel, msg_parts)
 
         for channel, stream in channels.items():
             stream.on_recv(partial(buffer_msg, channel))
 
     def get_buffer(self, kernel_id, session_key):
-        """Get the buffer for a given kernel
+        """Hand the buffer for a kernel over to a reconnecting session.
+
+        The buffered messages stay charged against the quota (and remain
+        eligible for eviction) while the reconnect probe runs.  They are
+        released from the quota only once delivered or when the handoff is
+        abandoned.
 
         Parameters
         ----------
         kernel_id : str
-            The id of the kernel to stop buffering.
+            The id of the kernel whose buffer is requested.
         session_key : str, optional
             The session_key, if any, that should get the buffer.
             If the session_key matches the current buffered session_key,
@@ -390,32 +618,91 @@ class MappingKernelManager(MultiKernelManager):
 
         buffer_info = self._kernel_buffers[kernel_id]
         if buffer_info["session_key"] == session_key:
-            # remove buffer
-            self._kernel_buffers.pop(kernel_id)
-            # only return buffer_info if it's a match
+            # keep the buffer registered while the reconnect probe is running:
+            # ordinary messages on the buffered channels continue to be
+            # enqueued, stay charged, and remain eligible for eviction.
+            buffer_info["state"] = "handoff"
             return buffer_info
         else:
+            # a different session is reconnecting: this buffer will never
+            # be replayed
             self.stop_buffering(kernel_id)
+            return None
 
-    def stop_buffering(self, kernel_id):
-        """Stop buffering kernel messages
+    def discard_handoff_buffer(self, kernel_id, session_key=None):
+        """Discard a buffer handed off for replay but never delivered.
 
-        Parameters
-        ----------
-        kernel_id : str
-            The id of the kernel to stop buffering.
+        Used when a reconnect probe fails or is cancelled, the connection is
+        replaced, or the reconnecting session changes.  The buffered streams
+        stay owned by the reconnecting connection; only the quota bytes are
+        returned to the pool.
         """
-        self.log.debug("Clearing buffer for %s", kernel_id)
-        self._check_kernel_id(kernel_id)
-
-        if kernel_id not in self._kernel_buffers:
+        buffer_info = self._kernel_buffers.get(kernel_id)
+        if buffer_info is None:
             return
-        buffer_info = self._kernel_buffers.pop(kernel_id)
-        # close buffering streams
-        for stream in buffer_info["channels"].values():
-            if not stream.socket.closed:
-                stream.on_recv(None)
-                stream.close()
+        if buffer_info["state"] != "handoff":
+            return
+        if session_key is not None and buffer_info["session_key"] != session_key:
+            return
+        # the probe connection owns these streams now; only release the quota
+        self._kernel_buffers.pop(kernel_id, None)
+        self._discard_buffer_info(kernel_id, buffer_info, close_channels=False)
+
+    def ack_handoff_buffer(self, kernel_id):
+        """Acknowledge successful delivery of a handed-off buffer.
+
+        Called after the remaining buffered messages have been handed to the
+        outgoing message handler, so their bytes leave the quota.
+        """
+        buffer_info = self._kernel_buffers.get(kernel_id)
+        if buffer_info is None:
+            return
+        if buffer_info["state"] != "handoff":
+            return
+        self._release_buffer_entries(buffer_info)
+        self._unregister_buffer_restart_callbacks(kernel_id, buffer_info)
+        # the streams now belong to the live connection; only unregister the
+        # buffering bookkeeping
+        self._kernel_buffers.pop(kernel_id, None)
+
+    def _unregister_buffer_restart_callbacks(self, kernel_id, buffer_info):
+        """Remove the restart/dead callbacks registered for a buffer."""
+        callback = buffer_info.get("restart_callback")
+        if callback is None or kernel_id not in self:
+            return
+        try:
+            self.remove_restart_callback(kernel_id, callback)
+            self.remove_restart_callback(kernel_id, callback, "dead")
+        except Exception:
+            self.log.debug("Could not remove buffer restart callbacks for %s", kernel_id)
+
+    def _release_kernel_buffer(self, kernel_id):
+        """Release everything buffered for a kernel without closing streams.
+
+        Used on kernel restart/death: undelivered messages and messages already
+        handed to a reconnect probe both leave the quota immediately.
+        """
+        buffer_info = self._kernel_buffers.get(kernel_id)
+        if buffer_info is None:
+            return
+        self._release_buffer_entries(buffer_info)
+        self._unregister_buffer_restart_callbacks(kernel_id, buffer_info)
+        self._kernel_buffers.pop(kernel_id, None)
+
+    def _discard_buffer_info(self, kernel_id, buffer_info, close_channels=True):
+        """Common teardown for a registered kernel buffer."""
+        self._unregister_buffer_restart_callbacks(kernel_id, buffer_info)
+        # close buffering streams. During a handoff the streams may already
+        # have been adopted (or closed) by the reconnecting connection.
+        if close_channels:
+            for stream in buffer_info["channels"].values():
+                if getattr(getattr(stream, "socket", None), "closed", False):
+                    continue
+                try:
+                    stream.on_recv(None)
+                    stream.close()
+                except Exception:
+                    self.log.debug("Error closing buffered stream for %s", kernel_id)
 
         msg_buffer = buffer_info["buffer"]
         if msg_buffer:
@@ -424,6 +711,29 @@ class MappingKernelManager(MultiKernelManager):
                 len(msg_buffer),
                 buffer_info["session_key"],
             )
+        self._release_buffer_entries(buffer_info)
+
+    def stop_buffering(self, kernel_id):
+        """Stop buffering kernel messages
+
+        Closes the buffered channels, discards any undelivered messages and
+        returns their charged bytes to the offline buffer quota.
+
+        Parameters
+        ----------
+        kernel_id : str
+            The id of the kernel to stop buffering.
+        """
+        self.log.debug("Clearing buffer for %s", kernel_id)
+
+        if kernel_id not in self._kernel_buffers:
+            return
+        buffer_info = self._kernel_buffers.pop(kernel_id)
+        # Streams handed to a reconnect probe stay owned by that connection;
+        # only close channels while still in the buffering state.
+        self._discard_buffer_info(
+            kernel_id, buffer_info, close_channels=buffer_info["state"] == "buffering"
+        )
 
     async def _async_shutdown_kernel(self, kernel_id, now=False, restart=False):
         """Shutdown a kernel by kernel_id"""
@@ -449,6 +759,10 @@ class MappingKernelManager(MultiKernelManager):
     async def _async_restart_kernel(self, kernel_id, now=False):
         """Restart a kernel by kernel_id"""
         self._check_kernel_id(kernel_id)
+        # The old kernel instance is gone: any messages it produced but never
+        # delivered (including ones a reconnect probe already took over) leave
+        # the offline buffer quota immediately.
+        self._release_kernel_buffer(kernel_id)
         await self.pinned_superclass._async_restart_kernel(self, kernel_id, now=now)
         kernel = self.get_kernel(kernel_id)
         # return a Future that will resolve when the kernel has successfully restarted

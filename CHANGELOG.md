@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 <!-- <START NEW CHANGELOG ENTRY> -->
 
+## Unreleased
+
+### Enhancements made
+
+- Add `MappingKernelManager.offline_buffer_max_bytes` to cap the total size of messages buffered for disconnected frontends, with shared byte accounting across kernels and channels, oldest-first eviction, and `offline_buffer_bytes()` to query current usage.
+
 ## 2.17.0
 
 ([Full Changelog](https://github.com/jupyter-server/jupyter_server/compare/v2.16.0...4484f122a70014c864b44fd0d8f50f660dae1538))

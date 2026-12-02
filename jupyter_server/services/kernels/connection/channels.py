@@ -155,13 +155,19 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
             self.channels[channel] = stream = meth(identity=identity)
             stream.channel = channel
 
-    def nudge(self):
+    def nudge(self, use_transient_iopub=False):
         """Nudge the zmq connections with kernel_info_requests
         Returns a Future that will resolve when we have received
         a shell or control reply and at least one iopub message,
         ensuring that zmq subscriptions are established,
         sockets are fully connected, and kernel is responsive.
         Keeps retrying kernel_info_request until these are both received.
+
+        When ``use_transient_iopub`` is True, a short-lived iopub socket is
+        used to verify the subscription instead of the connection's iopub
+        channel. This keeps messages received on the buffered iopub channel
+        during a reconnect probe flowing into the offline buffer, rather than
+        consuming them as probe traffic.
         """
         # Do not nudge busy kernels as kernel info requests sent to shell are
         # queued behind execution requests.
@@ -180,8 +186,13 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
         # Use a transient control channel to prevent leaking
         # control responses to the front-end.
         control_channel = self.kernel_manager.connect_control()
-        # The IOPub used by the client, whose subscriptions we are verifying.
-        iopub_channel = self.channels["iopub"]
+        # The IOPub whose subscriptions we are verifying. On reconnect this is
+        # a transient socket so that ordinary messages keep landing in the
+        # offline buffer held by the connection's buffered iopub channel.
+        if use_transient_iopub:
+            iopub_channel = self.kernel_manager.connect_iopub()
+        else:
+            iopub_channel = self.channels["iopub"]
 
         info_future: Future[t.Any] = Future()
         iopub_future: Future[t.Any] = Future()
@@ -199,6 +210,9 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
             """Common cleanup"""
             loop.remove_timeout(nudge_handle)
             iopub_channel.stop_on_recv()
+            if use_transient_iopub and not iopub_channel.closed():
+                # the transient iopub socket exists only for this probe
+                iopub_channel.close()
             if not shell_channel.closed():
                 shell_channel.close()
             if not control_channel.closed():
@@ -340,6 +354,8 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
         buffer_info = self.multi_kernel_manager.get_buffer(self.kernel_id, self.session_key)
         if buffer_info and buffer_info["session_key"] == self.session_key:
             self.log.info("Restoring connection for %s", self.session_key)
+            # this connection owns the reconnect probe and the captured channels
+            buffer_info["connection"] = self
             if self.multi_kernel_manager.ports_changed(self.kernel_id):
                 # If the kernel's ports have changed (some restarts trigger this)
                 # then reset the channels so nudge() is using the correct iopub channel
@@ -348,15 +364,38 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
                 # The kernel's ports have not changed; use the channels captured in the buffer
                 self.channels = buffer_info["channels"]
 
-            connected = self.nudge()
+            # Probe with a transient iopub socket: ordinary messages arriving
+            # on the buffered iopub channel during the probe stay buffered and
+            # keep counting against the offline buffer quota, while the probe's
+            # own requests and replies are not buffered.
+            connected = self.nudge(use_transient_iopub=True)
+            replay_buffer = buffer_info["buffer"]
 
-            def replay(value):
-                replay_buffer = buffer_info["buffer"]
-                if replay_buffer:
-                    self.log.info("Replaying %s buffered messages", len(replay_buffer))
-                    for channel, msg_list in replay_buffer:
-                        stream = self.channels[channel]
-                        self.handle_outgoing_message(stream, msg_list)
+            def replay(future):
+                """Hand buffered messages to the outgoing handler once the probe is ready."""
+                if future.cancelled() or future.exception() is not None:
+                    # probe failed or was cancelled: the pending messages are dropped
+                    self.multi_kernel_manager.discard_handoff_buffer(
+                        self.kernel_id, self.session_key
+                    )
+                    return
+                if not replay_buffer:
+                    self.multi_kernel_manager.ack_handoff_buffer(self.kernel_id)
+                    return
+                self.log.info("Replaying %s buffered messages", len(replay_buffer))
+                try:
+                    for entry in replay_buffer:
+                        # entries may have been evicted from the quota while the
+                        # probe was running; only deliver the ones still held
+                        if entry.released:
+                            continue
+                        stream = self.channels[entry.channel]
+                        self.handle_outgoing_message(stream, entry.msg_parts)
+                finally:
+                    # every entry is handed over at most once: whatever was not
+                    # delivered is discarded, and all charged bytes leave the
+                    # quota even if delivery raised.
+                    self.multi_kernel_manager.ack_handoff_buffer(self.kernel_id)
 
             connected.add_done_callback(replay)
         else:
@@ -385,10 +424,15 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
         )
 
         def subscribe(value):
+            # only take over live messages from a successful connection;
+            # failed or cancelled probes leave the channels untouched
+            if value.cancelled() or value.exception() is not None:
+                return
             for stream in self.channels.values():
                 stream.on_recv_stream(self.handle_outgoing_message)
 
         connected.add_done_callback(subscribe)
+        self._connect_future = connected
         ZMQChannelsWebsocketConnection._open_sockets.add(self)
         return connected
 
@@ -415,9 +459,59 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
                 "dead",
             )
 
+            # If a reconnect probe started by this connection is still in
+            # flight, the connection has been superseded: cancel the probe and
+            # discard the messages waiting to be replayed. Only act when this
+            # connection still owns the handoff, so a stale disconnect cannot
+            # cancel a probe belonging to a newer replacement connection.
+            connected = getattr(self, "_connect_future", None)
+            handoff = self.multi_kernel_manager._kernel_buffers.get(self.kernel_id)
+            handoff_owned = handoff is not None and handoff.get("connection") is self
+            if (
+                connected is not None
+                and not connected.done()
+                and handoff is not None
+                and handoff.get("state") == "handoff"
+                and handoff_owned
+            ):
+                self.log.info("Cancelling in-flight reconnect probe for %s", self.session_key)
+                connected.cancel()
+                self.multi_kernel_manager.discard_handoff_buffer(self.kernel_id, self.session_key)
+                # the cancelled probe's done callbacks (replay/subscribe) do
+                # not run synchronously, so the channels captured by the
+                # buffer never get live handlers again; close them instead of
+                # buffering against a probe that will not complete.
+                for stream in self.channels.values():
+                    if stream is not None and not stream.closed():
+                        try:
+                            stream.on_recv(None)
+                            stream.close()
+                        except Exception:
+                            self.log.debug(
+                                "Error closing channel while cancelling probe for %s",
+                                self.session_key,
+                            )
+                self.channels = {}
+            elif handoff is not None and handoff.get("state") == "handoff" and not handoff_owned:
+                # A newer replacement connection owns the in-flight handoff and
+                # its channels: this stale connection must not close, rebuffer,
+                # or otherwise touch them.
+                self.log.info(
+                    "Ignoring stale disconnect while a newer connection owns %s",
+                    self.session_key,
+                )
+                self.channels = {}
+                try:
+                    ZMQChannelsWebsocketConnection._open_sockets.remove(self)
+                    self._close_future.set_result(None)
+                except Exception:
+                    pass
+                return
+
             # start buffering instead of closing if this was the last connection
             if (
-                self.kernel_id in self.multi_kernel_manager._kernel_connections
+                self.channels
+                and self.kernel_id in self.multi_kernel_manager._kernel_connections
                 and self.multi_kernel_manager._kernel_connections[self.kernel_id] == 0
             ):
                 self.multi_kernel_manager.start_buffering(
@@ -430,10 +524,18 @@ class ZMQChannelsWebsocketConnection(BaseKernelWebsocketConnection):
         # This method can be called twice, once by self.kernel_died and once
         # from the WebSocket close event. If the WebSocket connection is
         # closed before the ZMQ streams are setup, they could be None.
-        for stream in self.channels.values():
-            if stream is not None and not stream.closed():
-                stream.on_recv(None)
-                stream.close()
+        # A stale disconnect must never close channels adopted by another open
+        # connection (for example a successful reconnect sharing the buffered
+        # streams), so skip the teardown if another open socket still owns them.
+        shared_channels = any(
+            other is not self and getattr(other, "channels", None) is self.channels
+            for other in ZMQChannelsWebsocketConnection._open_sockets
+        )
+        if not shared_channels:
+            for stream in self.channels.values():
+                if stream is not None and not stream.closed():
+                    stream.on_recv(None)
+                    stream.close()
 
         self.channels = {}
         try:
